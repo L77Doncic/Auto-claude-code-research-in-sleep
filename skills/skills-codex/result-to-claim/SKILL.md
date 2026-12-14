@@ -2,14 +2,25 @@
 name: result-to-claim
 description: Use when experiments complete to judge what claims the results support, what they don't, and what evidence is still missing. A secondary Codex agent evaluates results against intended claims and routes to next action (pivot, supplement, or confirm). Use after experiments finish — before writing the paper or running ablations.
 argument-hint: "[experiment-description-or-wandb-run]"
-allowed-tools: Bash(*), Read, Grep, Glob, Write, Edit
+allowed-tools: Bash(*), Read, Grep, Glob, Write, Edit, mcp__antigravity__antigravity, mcp__antigravity__antigravity-reply, mcp__grok__grok, mcp__grok__grok-reply, mcp__claude-review__review, mcp__claude-review__review_reply, mcp__claude-review__review_start, mcp__claude-review__review_reply_start, mcp__claude-review__review_status
 ---
 
 # Result-to-Claim Gate
 
+> **Before each reviewer slot**, follow [Selectable Reviewers](../shared-references/reviewer-backends.md):
+> resolve invocation → `.aris/reviewer.json` → Codex default (fresh native reviewer)
+> with `reviewer_route.py` through the canonical helper resolver, preserving this
+> slot's tier, fresh contexts, source/image inputs and deterministic gates.
+> Codex examples/pins below apply only to `backend=codex`; other routes use their
+> own first-call/reply contract. Save the route and actual returned identity;
+> unavailable selections are `REVIEW_UNAVAILABLE`. Classify acceptance from actual
+> families/completion/scope. Forward invocation reviewer/model/effort overrides
+> to reviewer-bearing children. Generation workers are unchanged.
+
+
 > **Codex assurance:** deterministic evidence existence can be accepted, while
 > the base semantic claim judgment records `review_independence: same-family`
-> and `acceptance_status: provisional`. Cross-family overlays may record
+> and `acceptance_status: provisional`. Completed positive reviews with known different model families may record
 > accepted; reviewer failure emits BLOCKED.
 
 Experiments produce numbers; this gate decides what those numbers *mean*. Collect results from available sources, get a secondary Codex judgment, then auto-route based on the verdict.
@@ -23,6 +34,15 @@ Experiments produce numbers; this gate decides what those numbers *mean*. Collec
 - When results are ambiguous and you need an objective second opinion
 
 ## Workflow
+
+**Pipeline checkpoint** (only when requested by `research-pipeline`).
+Include the supplied results and original success criterion in Step 1.
+Keep the evidence pre-check, selected reviewer, integrity checks, trace and
+unavailable-review behavior. After Step 3 and integrity checks, return the
+assessment and trace to the caller **before Step 4**. The pipeline owns the
+decision. Skip downstream actions and wiki updates in this mode. Do not
+replace the working claim or emit final paper claims. Normal standalone and
+end-of-review calls retain the full workflow.
 
 ### Step 1: Collect Results
 
@@ -64,13 +84,16 @@ fi
 Treat `path_missing` and `value_not_found` as unsupported evidence before the
 semantic review. `verified` means only that the cited value exists; it does not
 prove the claim. Pass the pre-check JSON path to the fresh reviewer. The Codex
-reviewer's positive result remains `review_independence: same-family` and
-`acceptance_status: provisional`; a deterministic evidence check never upgrades
+reviewer's positive result is classified from actual identities; a same-family
+result remains `review_independence: same-family` and
+`acceptance_status: provisional`. A deterministic evidence check never upgrades
 a semantic claim to accepted by itself.
 
 ### Step 2: Codex Judgment
 
 Send the collected results to a secondary Codex agent for objective evaluation:
+
+> Resolve this reviewer slot first; the following is the `backend=codex` example.
 
 ```text
 spawn_agent:
@@ -104,6 +127,12 @@ spawn_agent:
     6. next_experiments_needed: specific experiments to fill gaps (if any)
     7. confidence: high | medium | low
 
+    For a pipeline checkpoint also report contribution and comparability.
+    Compare against the strongest credible baseline on the intended tasks.
+    Separate protocol, implementation or budget gaps from contrary evidence.
+    Identify any one comparison that would change the decision and explain
+    why the result matters for the original objective.
+
     Be honest. Do not inflate claims beyond what the data supports.
     A single positive result on one dataset does not support a general claim.
 ```
@@ -120,6 +149,7 @@ Extract structured fields from the secondary Codex response:
 - suggested_claim_revision: "..."
 - next_experiments_needed: "..."
 - confidence: high | medium | low
+- contribution and comparability: [pipeline checkpoint only]
 ```
 
 ### Step 3.5: Check Experiment Integrity (if audit exists)
@@ -145,6 +175,10 @@ else:
 ```
 
 See `shared-references/experiment-integrity.md` for the full integrity protocol.
+
+**Pipeline checkpoint returns here.** Send the original claim, support,
+confidence, comparison, evidence gaps and trace to the pipeline. Only the
+full workflow continues below.
 
 ### Step 4: Route Based on Verdict
 
@@ -231,8 +265,9 @@ if research-wiki/ exists:
 - A single positive result on one dataset does not support a general claim. Be honest about scope.
 - If `confidence` is low, treat the judgment as inconclusive and add experiments rather than committing to a claim.
 - **Fail closed if the reviewer is unavailable.** Follow the capability fallback
-  in `reviewer-routing.md` (`gpt-6-astra` + `ultra` → `gpt-6-astra` + `xhigh`
-  → `gpt-5.5` + `xhigh`), and never downgrade on timeout, rate-limit, auth,
+  in `reviewer-routing.md` (`gpt-6-astra` + `ultra` → `gpt-6-astra` + `xhigh`,
+  then the model capability fallbacks with `gpt-6.1-sol` + `xhigh` first), and
+  never downgrade on timeout, rate-limit, auth,
   transport, server, or context errors. If no allowed pair succeeds, write a
   traced `BLOCKED` review record with the unavailable route and evidence paths, write
   `CLAIMS_FROM_RESULTS.md` containing only `verdict: REVIEW_UNAVAILABLE`, record

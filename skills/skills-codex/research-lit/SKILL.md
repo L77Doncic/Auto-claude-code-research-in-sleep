@@ -69,7 +69,7 @@ Examples:
 | 5 | **Semantic Scholar API** | `semantic-scholar` | `$S2_FETCHER` resolves (canonical name `semantic_scholar_fetch.py`, per integration-contract §2 Codex chain) | Published venue papers (IEEE, ACM, Springer) with structured metadata: citation counts, venue info, TLDR. **Only runs when explicitly requested** |
 | 6 | **DeepXiv CLI** | `deepxiv` | `$DEEPXIV_FETCHER` resolves (canonical name `deepxiv_fetch.py`, per integration-contract §2) **and** `deepxiv` CLI present | Progressive paper retrieval: search, brief, head, section, trending, web search. **Only runs when explicitly requested** |
 | 7 | **Exa Search** | `exa` | `$EXA_FETCHER` resolves (canonical name `exa_search.py`, per integration-contract §2); fetcher handles `exa-py` SDK + API key internally | AI-powered broad web search with content extraction (highlights, text, summaries). Covers blogs, docs, news, companies, and research papers beyond arXiv/S2. **Only runs when explicitly requested** |
-| 8 | **Gemini** (MCP / CLI) | `gemini` | `mcp__gemini-cli__ask-gemini` is available, or `gemini` CLI is installed | AI-powered broad literature discovery that decomposes topics into sub-problems, aliases, and variants. **Only runs when explicitly requested** |
+| 8 | **Gemini** (Antigravity CLI) | `gemini` | Signed-in `agy`, or an existing legacy Gemini CLI / MCP setup | Broad literature discovery, enabled by explicitly including `gemini` in the source list |
 | 9 | **OpenAlex** | `openalex` | `$OPENALEX_FETCHER` resolves (canonical name `openalex_fetch.py`, per integration-contract §2 Codex chain) and Python `requests` is importable | Open citation graph with institutional affiliations, funding data, and broad work metadata. **Only runs when explicitly requested** |
 
 > If the user explicitly requests Zotero or Obsidian and that source is not configured, stop and tell the user how to enable it. Only sources that were not requested may be skipped silently.
@@ -78,14 +78,28 @@ Examples:
 
 ### Per-source/per-paper fan-out
 
-Retrieval and extraction are breadth-bound. Use fresh `spawn_agent` shards when
-delegation is available, or the same work sequentially otherwise. Every shard
-is read-only and returns
-`{"shard_id": ..., "entries": [{"payload": ..., "dedup_key": "<DOI/arXiv/id>"}]}`.
-The parent invokes every resolved source, unions results, mechanically dedups on
-canonical IDs, and writes once. Shards do not rank paper quality. Source
-verification remains deterministic; optional Codex synthesis review is
-same-family provisional. See
+Retrieval and extraction are breadth-bound. Freeze and sort canonical paper IDs,
+then partition them deterministically into `max_shards: 8` or fewer batches.
+The executor may use at most `max_concurrency: 4` active shards and requests
+`max_turns: 8`, read-only behavior, and `recursion: false` in every
+leaf-equivalent prompt.
+
+**Stock Codex enforcement: prompt-only.** Standard Codex `spawn_agent` exposes
+no per-child tool allowlist, recursion flag, or child turn-cap parameter. These
+worker restrictions are prompt conventions unless the active host supplies
+structural enforcement, so stock Codex does not provide the same hard tool,
+non-recursion, and turn boundary as the Claude leaf. The executor still enforces
+fixed shard and concurrency limits, no replacement workers, and the coverage
+receipt. A failed, malformed, or timed-out shard gets at most one executor-side
+**sequential fallback** and no replacement agent. Each shard
+returns `{shard_id, assigned_unit_ids, covered_unit_ids, status, entries,
+errors}`, with canonical DOI/arXiv/title IDs as `dedup_key`.
+
+Before synthesis, emit a **coverage receipt** that reconciles the frozen paper
+IDs with covered IDs and lists every failed or uncovered paper explicitly. The
+parent invokes every resolved source, unions results, mechanically dedups on
+canonical IDs, and writes once. Source verification remains deterministic;
+optional Codex synthesis review is same-family provisional. See
 [`fan-out-pattern.md`](../shared-references/fan-out-pattern.md).
 
 ### Step 0a: Search Zotero Library (if available)
@@ -304,40 +318,7 @@ If `exa_search.py` or the `exa-py` SDK is unavailable, skip this source graceful
 
 **Gemini search** (only when `gemini` is in sources):
 
-When the user explicitly requests `— sources: gemini` (or includes `gemini` in a combined source list), use Gemini for AI-powered broad literature discovery.
-
-**Priority 1 — Gemini MCP** (preferred): Call `mcp__gemini-cli__ask-gemini` with the search prompt:
-
-```
-mcp__gemini-cli__ask-gemini({
-  prompt: 'You are a research literature scout. Search comprehensively for papers on: "QUERY"
-
-IMPORTANT CONSTRAINTS:
-1. Search from MULTIPLE angles — decompose the topic into sub-problems, aliases, neighboring tasks, and common benchmark/settings variants.
-2. Prefer papers that are genuinely relevant, not merely keyword-adjacent.
-3. Include top venues, journals, surveys, recent preprints, and papers with code when available.
-4. Focus on papers from 2022 onward unless older foundational work is necessary.
-
-For EACH paper found, provide ALL of the following:
-- Title: [exact title]
-- Authors: [full author list]
-- Year: [publication year]
-- Venue: [exact conference/journal name + year, or "arXiv preprint"]
-- arXiv ID: [format 2401.12345, or "N/A"]
-- DOI: [if available, or "N/A"]
-- Code URL: [GitHub/GitLab link if available, or "No code"]
-- Summary: [one-sentence core contribution]
-
-Find at least 15 papers.',
-  model: 'auto-gemini-3'
-})
-```
-
-**Priority 2 — Gemini CLI fallback** (if MCP unavailable): Use `gemini -p "...same prompt..." 2>/dev/null` via Bash (timeout: 120s).
-
-If both MCP and CLI are unavailable, skip this source gracefully and continue with the remaining requested sources.
-
-**Why use Gemini?** Gemini provides AI-driven discovery that goes beyond keyword matching — it decomposes topics, explores naming variants, and surfaces papers that traditional API-based searches may miss. It fills a different retrieval niche from structured database queries.
+Read the sibling [Gemini search skill](../gemini-search/SKILL.md) and run its search with the topic and filters from this request. If only this skill was installed, build a prompt asking for web search, the requested topic and filters, and primary paper links. Run `agy --sandbox -p "$prompt"` with a Gemini model selected in AGY, then open the links and match the titles and metadata. If Gemini is unavailable or produces no verified papers, report that outcome and continue with the other requested sources.
 
 **De-duplication against other sources**:
 - Match by arXiv ID first, DOI second, normalized title third
@@ -403,6 +384,29 @@ ARXIV_FETCHER=""
 - Skip papers already in the local library
 - 1-second delay between downloads (rate limiting)
 - Verify each PDF > 10 KB
+
+### Step 1.6: Freeze Worker-Readable Evidence (mandatory before dispatch)
+
+The executor still owns the retrieval context and all writes. Before Step 2,
+it must create one read-only file per shard under
+`.aris/verify-papers/research-lit-evidence/`. Each file contains only that
+shard's assigned papers and records `paper_id`, `title`,
+`verification_status`, `abstract`, `source_excerpt`, `local_pdf_path`,
+`local_note_paths`, and `evidence_status`.
+
+Populate these fields from already retrieved API abstracts/excerpts, Zotero or
+Obsidian text, or readable local PDF/note paths. Identity fields or remote URLs
+alone are not sufficient for a worker that lacks reliable access to the
+parent's retrieval context. Pass the shard's absolute evidence-file path and
+assigned IDs in the worker prompt; the worker may extract only claims supported
+by that file.
+
+If a paper has no abstract, source excerpt, readable local PDF, or readable
+local note, record `evidence_status: UNPROCESSABLE_NO_LOCAL_EVIDENCE`. Do not
+dispatch it as completed work and do not infer method or results from its title.
+The executor may use the one allowed sequential fallback to gather/process
+local evidence; otherwise keep the paper explicitly uncovered and
+`UNPROCESSED` in the coverage receipt.
 
 ### Step 2: Analyze Each Paper
 For each relevant paper (from all sources), extract:
